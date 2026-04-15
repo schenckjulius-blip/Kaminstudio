@@ -1,0 +1,1103 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover"/>
+<meta name="apple-mobile-web-app-capable" content="yes"/>
+<meta name="apple-mobile-web-app-status-bar-style" content="default"/>
+<meta name="apple-mobile-web-app-title" content="Kaminstudio Cölbe"/>
+<title>Kaminstudio Cölbe Service</title>
+
+<!-- ═══════════════════════════════════════════════════════════
+     ⚙️  KONFIGURATION — hier trägst du deine Zugangsdaten ein
+     ═══════════════════════════════════════════════════════════ -->
+<script>
+  window.APP_CONFIG = {
+    // Passwort zum Einloggen in die App
+    PASSWORD: "coelbe2024",
+
+    // Supabase — von https://supabase.com (kostenlos)
+    // Nach Anmeldung: Settings → API → Project URL & anon key kopieren
+    SUPABASE_URL: "DEINE_SUPABASE_URL",
+    SUPABASE_KEY: "DEIN_SUPABASE_ANON_KEY",
+
+    // Anthropic API Key — von https://console.anthropic.com
+    ANTHROPIC_KEY: "DEIN_ANTHROPIC_API_KEY",
+  };
+</script>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.2/babel.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; background: #F2F1EF; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Helvetica Neue', sans-serif; }
+  #root { height: 100%; }
+  input, textarea, select, button { font-family: inherit; }
+  ::-webkit-scrollbar { display: none; }
+  * { -webkit-tap-highlight-color: transparent; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+
+<script type="text/babel">
+const { useState, useEffect, useRef, useCallback } = React;
+
+// ─── Supabase Client ──────────────────────────────────────────────────────────
+const sb = supabase.createClient(
+  window.APP_CONFIG.SUPABASE_URL,
+  window.APP_CONFIG.SUPABASE_KEY
+);
+
+// ─── DB Helpers ───────────────────────────────────────────────────────────────
+const dbGet = async (table) => {
+  const { data, error } = await sb.from(table).select("*").order("created_at", { ascending: true });
+  if (error) { console.error(table, error); return []; }
+  return data || [];
+};
+const dbUpsert = async (table, row) => {
+  const { error } = await sb.from(table).upsert(row, { onConflict: "id" });
+  if (error) console.error("upsert", table, error);
+};
+const dbDelete = async (table, id) => {
+  const { error } = await sb.from(table).delete().eq("id", id);
+  if (error) console.error("delete", table, error);
+};
+
+// ─── Utils ────────────────────────────────────────────────────────────────────
+const uid = () => crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2);
+const todayStr = () => new Date().toISOString().split("T")[0];
+const fmtDate = (d) => d ? new Date(d + "T12:00").toLocaleDateString("de-DE") : "–";
+const fmtMonthYear = (d) => d ? new Date(d + "T12:00").toLocaleDateString("de-DE", { month: "long", year: "numeric" }) : "–";
+const fmtMonthNav = (d) => new Date(d).toLocaleDateString("de-DE", { month: "long", year: "numeric" });
+const daysUntil = (d) => Math.ceil((new Date(d + "T12:00") - new Date()) / 86400000);
+
+// Saisonales Nutzungsprofil h/Tag (Jan=0 … Dez=11)
+const SEASON_H = [5.5, 5.0, 3.5, 1.5, 0.5, 0, 0, 0, 0.5, 2.0, 4.0, 5.5];
+const WARTUNG_H = 2000;
+
+const estimateDate = (fromDate, remainingH, hProTag) => {
+  if (hProTag != null && hProTag > 0) {
+    const days = Math.ceil(remainingH / hProTag);
+    const d = new Date(fromDate + "T12:00"); d.setDate(d.getDate() + days);
+    return d.toISOString().split("T")[0];
+  }
+  // Saisonal
+  let rem = remainingH;
+  const d = new Date(fromDate + "T12:00");
+  let safety = 0;
+  while (rem > 0 && safety++ < 3650) { rem -= SEASON_H[d.getMonth()]; d.setDate(d.getDate() + 1); }
+  return d.toISOString().split("T")[0];
+};
+
+const calcNextWartung = (o) => {
+  const ref = o.letzte_analyse_datum || o.letzte_wartung || todayStr();
+  const gelaufen = (o.betriebsstunden || 0) % WARTUNG_H;
+  const remaining = WARTUNG_H - gelaufen;
+  return estimateDate(ref, remaining, o.h_pro_tag ?? null);
+};
+
+// ─── Design ───────────────────────────────────────────────────────────────────
+const C = {
+  bg:"#F2F1EF", card:"#FFFFFF", input:"#F7F6F4",
+  border:"#E2DED8",
+  orange:"#E8650A", orangeL:"#FEF0E7", orangeM:"#F4C9AD",
+  dark:"#2B2B2B",
+  text:"#1E1C1A", mid:"#6A6560", light:"#A09890",
+  green:"#2E7D4F", greenL:"#EAF5EE",
+  red:"#C0351F", redL:"#FDECEA",
+  blue:"#1A5EA8", blueL:"#EAF1FB",
+};
+
+// ─── SVG Icons ────────────────────────────────────────────────────────────────
+const Ico = ({ n, s=20, c }) => {
+  const p = { width:s, height:s, viewBox:"0 0 24 24", fill:"none", stroke:c||"currentColor", strokeWidth:1.75, strokeLinecap:"round", strokeLinejoin:"round" };
+  const d = {
+    flame:  <svg {...p}><path d="M8.5 14.5A2.5 2.5 0 0011 12c0-1.38-.5-2-1-3-1.072-2.143-.224-4.054 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 01-7 7 7 7 0 01-7-7c0-1.045.232-2.015.5-2.5"/></svg>,
+    cal:    <svg {...p}><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>,
+    wrench: <svg {...p}><path d="M14.7 6.3a1 1 0 000 1.4l1.6 1.6a1 1 0 001.4 0l3.77-3.77a6 6 0 01-7.94 7.94l-6.91 6.91a2.12 2.12 0 01-3-3l6.91-6.91a6 6 0 017.94-7.94l-3.76 3.76z"/></svg>,
+    box:    <svg {...p}><path d="M21 16V8a2 2 0 00-1-1.73l-7-4a2 2 0 00-2 0l-7 4A2 2 0 003 8v8a2 2 0 001 1.73l7 4a2 2 0 002 0l7-4A2 2 0 0021 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>,
+    plus:   <svg {...p}><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>,
+    x:      <svg {...p}><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>,
+    back:   <svg {...p}><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg>,
+    check:  <svg {...p}><polyline points="20 6 9 17 4 12"/></svg>,
+    warn:   <svg {...p}><path d="M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>,
+    up:     <svg {...p}><polyline points="16 16 12 12 8 16"/><line x1="12" y1="12" x2="12" y2="21"/><path d="M20.39 18.39A5 5 0 0018 9h-1.26A8 8 0 103 16.3"/></svg>,
+    edit:   <svg {...p}><path d="M11 4H4a2 2 0 00-2 2v14a2 2 0 002 2h14a2 2 0 002-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 013 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>,
+    trash:  <svg {...p}><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 01-2 2H7a2 2 0 01-2-2V6m3 0V4a1 1 0 011-1h4a1 1 0 011 1v2"/></svg>,
+    spark:  <svg {...p}><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>,
+    cL:     <svg {...p}><polyline points="15 18 9 12 15 6"/></svg>,
+    cR:     <svg {...p}><polyline points="9 18 15 12 9 6"/></svg>,
+    lock:   <svg {...p}><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0110 0v4"/></svg>,
+    eye:    <svg {...p}><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>,
+    eyeOff: <svg {...p}><path d="M17.94 17.94A10.07 10.07 0 0112 20c-7 0-11-8-11-8a18.45 18.45 0 015.06-5.94M9.9 4.24A9.12 9.12 0 0112 4c7 0 11 8 11 8a18.5 18.5 0 01-2.16 3.19m-6.72-1.07a3 3 0 11-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>,
+  };
+  return <span style={{display:"inline-flex",alignItems:"center",justifyContent:"center",flexShrink:0}}>{d[n]||null}</span>;
+};
+
+// ─── UI Primitives ────────────────────────────────────────────────────────────
+const Card = ({children,style={},onClick}) => (
+  <div onClick={onClick} style={{background:C.card,borderRadius:14,border:`1px solid ${C.border}`,boxShadow:"0 1px 6px rgba(0,0,0,0.07)",...style}}>{children}</div>
+);
+const Div = () => <div style={{height:1,background:C.border}}/>;
+const OL = ({children}) => <div style={{fontSize:11,fontWeight:700,color:C.orange,textTransform:"uppercase",letterSpacing:"0.08em",marginBottom:6}}>{children}</div>;
+const Field = ({label,children}) => <div style={{marginBottom:14}}><OL>{label}</OL>{children}</div>;
+const Inp = (p) => <input {...p} style={{width:"100%",background:C.input,border:`1.5px solid ${C.border}`,borderRadius:10,padding:"11px 13px",color:C.text,fontSize:15,outline:"none",boxSizing:"border-box",...p.style}}/>;
+const TA = (p) => <textarea {...p} rows={3} style={{width:"100%",background:C.input,border:`1.5px solid ${C.border}`,borderRadius:10,padding:"11px 13px",color:C.text,fontSize:15,outline:"none",boxSizing:"border-box",resize:"vertical",...p.style}}/>;
+const Sel = ({value,onChange,children,style={}}) => <select value={value} onChange={onChange} style={{width:"100%",background:C.input,border:`1.5px solid ${C.border}`,borderRadius:10,padding:"11px 13px",color:C.text,fontSize:15,outline:"none",...style}}>{children}</select>;
+const PBtn = ({children,onClick,bg,style={}}) => <button onClick={onClick} style={{background:bg||C.orange,color:"#fff",border:"none",borderRadius:12,padding:"13px 20px",fontSize:15,fontWeight:700,cursor:"pointer",width:"100%",marginBottom:10,display:"flex",alignItems:"center",justifyContent:"center",gap:8,...style}}>{children}</button>;
+const GBtn = ({children,onClick,style={}}) => <button onClick={onClick} style={{background:"transparent",color:C.mid,border:`1.5px solid ${C.border}`,borderRadius:12,padding:"12px 20px",fontSize:15,fontWeight:600,cursor:"pointer",width:"100%",marginBottom:10,display:"flex",alignItems:"center",justifyContent:"center",gap:8,...style}}>{children}</button>;
+const DBtn = ({children,onClick}) => <button onClick={onClick} style={{background:"transparent",color:C.red,border:`1.5px solid ${C.red}`,borderRadius:12,padding:"12px 20px",fontSize:15,fontWeight:600,cursor:"pointer",width:"100%",marginBottom:10}}>{children}</button>;
+
+const Modal = ({title,onClose,children}) => (
+  <div style={{position:"fixed",inset:0,zIndex:300,background:"rgba(30,28,26,0.45)",backdropFilter:"blur(5px)",display:"flex",alignItems:"flex-end"}}>
+    <div style={{width:"100%",maxWidth:480,margin:"0 auto",background:"#FAFAF8",borderRadius:"22px 22px 0 0",maxHeight:"92vh",overflowY:"auto",boxShadow:"0 -8px 40px rgba(0,0,0,0.15)"}}>
+      <div style={{position:"sticky",top:0,background:"#FAFAF8",zIndex:10,padding:"18px 20px 14px",display:"flex",justifyContent:"space-between",alignItems:"center",borderBottom:`1px solid ${C.border}`}}>
+        <span style={{fontSize:17,fontWeight:700,color:C.text}}>{title}</span>
+        <button onClick={onClose} style={{background:C.bg,border:"none",borderRadius:"50%",width:32,height:32,fontSize:20,color:C.mid,cursor:"pointer",display:"flex",alignItems:"center",justifyContent:"center"}}>×</button>
+      </div>
+      <div style={{padding:"20px 20px 48px"}}>{children}</div>
+    </div>
+  </div>
+);
+
+// ─── Screenshot KI-Analyse ────────────────────────────────────────────────────
+const ScreenshotAnalyzer = ({onResult, prevStunden=null}) => {
+  const [imgs,setImgs] = useState([]);
+  const [loading,setLoading] = useState(false);
+  const [result,setResult] = useState(null);
+  const [err,setErr] = useState("");
+  const ref = useRef();
+
+  const addFiles = e => {
+    Array.from(e.target.files).forEach(f => {
+      const r = new FileReader();
+      r.onload = ev => setImgs(p => [...p, ev.target.result]);
+      r.readAsDataURL(f);
+    });
+    e.target.value="";
+  };
+
+  const analyze = async () => {
+    if(!imgs.length) return;
+    setLoading(true); setErr(""); setResult(null);
+    try {
+      const imgBlocks = imgs.map(b=>({type:"image",source:{type:"base64",media_type:"image/jpeg",data:b.split(",")[1]}}));
+      const hint = prevStunden!=null ? `\nHinweis: Beim letzten Mal waren es ${prevStunden} h.` : "";
+      const prompt = `Analysiere diese Pelletofen-App Screenshots. Antworte NUR mit JSON, kein Text:
+{"seriennummer":null,"typ":null,"mac":null,"betriebsstunden":null,"anzahlZuendungen":null,"alarme":[{"nr":1,"datum":"DD/MM/YYYY","uhrzeit":"HH:MM:SS","typ":"A01"}]}${hint}`;
+      const res = await fetch("https://api.anthropic.com/v1/messages",{
+        method:"POST",
+        headers:{"Content-Type":"application/json","x-api-key":window.APP_CONFIG.ANTHROPIC_KEY,"anthropic-version":"2023-06-01","anthropic-dangerous-direct-browser-access":"true"},
+        body:JSON.stringify({model:"claude-sonnet-4-20250514",max_tokens:800,messages:[{role:"user",content:[...imgBlocks,{type:"text",text:prompt}]}]})
+      });
+      const data = await res.json();
+      const raw = data.content?.[0]?.text||"{}";
+      setResult(JSON.parse(raw.replace(/```json|```/g,"").trim()));
+    } catch(e) { setErr("Analyse fehlgeschlagen – bitte erneut versuchen."); }
+    setLoading(false);
+  };
+
+  return (
+    <div>
+      <div onClick={()=>ref.current.click()} style={{border:`2px dashed ${C.orangeM}`,borderRadius:14,padding:"20px 16px",textAlign:"center",cursor:"pointer",background:C.orangeL,marginBottom:12}}>
+        <Ico n="up" s={26} c={C.orange}/>
+        <div style={{fontWeight:700,color:C.orange,fontSize:15,marginTop:6}}>Screenshots hochladen</div>
+        <div style={{fontSize:13,color:C.mid,marginTop:3}}>Zähler · Alarm-Historie · Gerätedaten</div>
+      </div>
+      <input ref={ref} type="file" accept="image/*" multiple style={{display:"none"}} onChange={addFiles}/>
+      {imgs.length>0 && (
+        <div style={{display:"flex",gap:8,flexWrap:"wrap",marginBottom:12}}>
+          {imgs.map((img,i)=>(
+            <div key={i} style={{position:"relative"}}>
+              <img src={img} style={{width:68,height:68,objectFit:"cover",borderRadius:10,border:`1px solid ${C.border}`}}/>
+              <button onClick={()=>setImgs(imgs.filter((_,j)=>j!==i))} style={{position:"absolute",top:-7,right:-7,background:C.red,border:"2px solid #fff",borderRadius:"50%",width:22,height:22,color:"#fff",fontSize:14,cursor:"pointer",display:"flex",alignItems:"center",justifyContent:"center"}}>×</button>
+            </div>
+          ))}
+          <button onClick={()=>ref.current.click()} style={{width:68,height:68,border:`2px dashed ${C.border}`,borderRadius:10,background:C.bg,cursor:"pointer",color:C.light,display:"flex",flexDirection:"column",alignItems:"center",justifyContent:"center",gap:3,fontSize:10}}>
+            <Ico n="plus" s={15} c={C.light}/>mehr
+          </button>
+        </div>
+      )}
+      {imgs.length>0 && !result && <PBtn onClick={analyze}>{loading?"⏳  Analysiere …":<><Ico n="spark" s={16} c="#fff"/>KI-Analyse starten</>}</PBtn>}
+      {err && <div style={{background:C.redL,border:`1px solid ${C.red}30`,borderRadius:10,padding:"10px 14px",color:C.red,fontSize:14,marginBottom:10}}>{err}</div>}
+      {result && (
+        <div style={{background:C.greenL,border:`1px solid ${C.green}40`,borderRadius:14,padding:16,marginBottom:12}}>
+          <div style={{fontWeight:700,color:C.green,marginBottom:10,fontSize:14,display:"flex",alignItems:"center",gap:6}}><Ico n="check" s={16} c={C.green}/>Erkannte Daten</div>
+          {[["Seriennummer",result.seriennummer],["Typ",result.typ],["Betriebsstunden",result.betriebsstunden!=null?`${result.betriebsstunden} h`:null],["Zündungen",result.anzahlZuendungen],["Alarme",result.alarme?.length?`${result.alarme.length} Einträge`:null]].filter(([,v])=>v!=null).map(([k,v])=>(
+            <div key={k} style={{display:"flex",justifyContent:"space-between",padding:"5px 0",borderBottom:`1px solid ${C.green}20`,fontSize:14}}>
+              <span style={{color:C.mid}}>{k}</span><span style={{fontWeight:600,color:C.text}}>{v}</span>
+            </div>
+          ))}
+          {prevStunden!=null && result.betriebsstunden!=null && (
+            <div style={{marginTop:8,background:C.orangeL,borderRadius:8,padding:"8px 12px",fontSize:13,color:C.orange,fontWeight:700}}>
+              Delta: +{Math.max(0,result.betriebsstunden-prevStunden)} h seit letztem Besuch
+            </div>
+          )}
+          <PBtn onClick={()=>onResult(result,imgs)} style={{marginTop:12,marginBottom:0,background:C.green}}><Ico n="check" s={16} c="#fff"/>Daten übernehmen</PBtn>
+        </div>
+      )}
+    </div>
+  );
+};
+
+// ─── Wartungsprotokoll ────────────────────────────────────────────────────────
+const AUFGABEN = ["Dichtungen geprüft/getauscht","Filter gereinigt/getauscht","Brennertopf gereinigt","Zündkerze geprüft/getauscht","Wärmetauscher gereinigt","Abgasweg gereinigt","Steuerung geprüft","Einstellungen optimiert"];
+
+const WartungsModal = ({ofen, lager, onSave, onClose}) => {
+  const [aufgaben,setAufgaben] = useState([]);
+  const [extras,setExtras] = useState([]);
+  const [extraInp,setExtraInp] = useState("");
+  const [verbrauch,setVerbrauch] = useState({});
+  const [notiz,setNotiz] = useState("");
+  const [newStunden,setNewStunden] = useState(null);
+  const [manStunden,setManStunden] = useState("");
+  const ref = useRef();
+
+  const toggle = a => setAufgaben(p=>p.includes(a)?p.filter(x=>x!==a):[...p,a]);
+  const addExtra = () => { if(extraInp.trim()){setExtras(p=>[...p,extraInp.trim()]);setExtraInp("");} };
+
+  const handleFiles = e => {
+    // Fotos direkt als base64 in newStunden-ähnlicher Weise speichern
+    // Hier werden Fotos für das Protokoll gesammelt
+  };
+
+  return (
+    <Modal title="Wartungsprotokoll" onClose={onClose}>
+      {/* Betriebsstunden */}
+      <div style={{background:C.orangeL,border:`1px solid ${C.orangeM}`,borderRadius:12,padding:"14px 15px",marginBottom:18}}>
+        <div style={{fontWeight:700,color:C.orange,fontSize:14,marginBottom:8}}>Betriebsstunden ablesen</div>
+        <div style={{fontSize:13,color:C.mid,marginBottom:10}}>
+          Aktuell gespeichert: <strong>{ofen.betriebsstunden||"?"} h</strong><br/>
+          Die neue Zahl ermöglicht die genaue Berechnung des nächsten Wartungstermins.
+        </div>
+        {newStunden!=null ? (
+          <div style={{display:"flex",justifyContent:"space-between",alignItems:"center"}}>
+            <span style={{color:C.text,fontWeight:700,fontSize:15}}>✓ {newStunden} h eingetragen</span>
+            <button onClick={()=>{setNewStunden(null);setManStunden("");}} style={{background:"none",border:"none",color:C.light,cursor:"pointer",fontSize:13}}>ändern</button>
+          </div>
+        ):(
+          <div style={{display:"flex",gap:8}}>
+            <Inp type="number" value={manStunden} onChange={e=>setManStunden(e.target.value)} placeholder={`z.B. ${(ofen.betriebsstunden||758)+150}`} style={{flex:1}}/>
+            <button onClick={()=>{if(manStunden)setNewStunden(Number(manStunden));}} style={{background:C.orange,border:"none",borderRadius:10,padding:"0 16px",color:"#fff",cursor:"pointer",fontWeight:700,fontSize:14}}>OK</button>
+          </div>
+        )}
+      </div>
+
+      {/* Aufgaben */}
+      <div style={{marginBottom:18}}>
+        <OL>Durchgeführte Arbeiten</OL>
+        <div style={{display:"flex",flexDirection:"column",gap:6}}>
+          {AUFGABEN.map(a=>(
+            <label key={a} style={{display:"flex",alignItems:"center",gap:10,padding:"10px 13px",background:aufgaben.includes(a)?C.orangeL:C.input,border:`1.5px solid ${aufgaben.includes(a)?C.orange:C.border}`,borderRadius:10,cursor:"pointer"}}>
+              <input type="checkbox" checked={aufgaben.includes(a)} onChange={()=>toggle(a)} style={{accentColor:C.orange,width:17,height:17,flexShrink:0}}/>
+              <span style={{fontSize:14,color:C.text}}>{a}</span>
+            </label>
+          ))}
+          {extras.map((a,i)=>(
+            <div key={i} style={{display:"flex",alignItems:"center",gap:8,padding:"10px 13px",background:C.orangeL,border:`1.5px solid ${C.orange}`,borderRadius:10}}>
+              <Ico n="check" s={14} c={C.orange}/><span style={{flex:1,fontSize:14,color:C.text}}>{a}</span>
+              <button onClick={()=>setExtras(p=>p.filter((_,j)=>j!==i))} style={{background:"none",border:"none",color:C.light,cursor:"pointer",fontSize:18}}>×</button>
+            </div>
+          ))}
+        </div>
+        <div style={{display:"flex",gap:8,marginTop:8}}>
+          <Inp value={extraInp} onChange={e=>setExtraInp(e.target.value)} placeholder="Weitere Aufgabe hinzufügen …" onKeyDown={e=>e.key==="Enter"&&addExtra()} style={{flex:1}}/>
+          <button onClick={addExtra} style={{background:C.orange,border:"none",borderRadius:10,padding:"0 14px",color:"#fff",cursor:"pointer",fontSize:20}}>+</button>
+        </div>
+      </div>
+
+      {/* Ersatzteile aus Lager */}
+      {lager.length>0 && (
+        <div style={{marginBottom:18}}>
+          <OL>Verbrauchte Ersatzteile</OL>
+          <Card style={{overflow:"hidden"}}>
+            {lager.map((item,i)=>(
+              <div key={item.id}>
+                {i>0&&<Div/>}
+                <div style={{display:"flex",alignItems:"center",gap:10,padding:"11px 14px",background:verbrauch[item.id]?C.orangeL:C.card}}>
+                  <div style={{flex:1}}>
+                    <div style={{fontSize:14,color:C.text,fontWeight:600}}>{item.name}</div>
+                    <div style={{fontSize:12,color:C.light}}>Lager: {item.bestand} {item.einheit}</div>
+                  </div>
+                  <div style={{display:"flex",alignItems:"center",gap:6}}>
+                    <button onClick={()=>setVerbrauch(v=>({...v,[item.id]:Math.max(0,(v[item.id]||0)-1)}))} style={{width:30,height:30,borderRadius:8,background:C.bg,border:`1px solid ${C.border}`,cursor:"pointer",fontSize:18,color:C.text,display:"flex",alignItems:"center",justifyContent:"center"}}>−</button>
+                    <span style={{minWidth:24,textAlign:"center",fontWeight:700,fontSize:16,color:verbrauch[item.id]?C.orange:C.light}}>{verbrauch[item.id]||0}</span>
+                    <button onClick={()=>setVerbrauch(v=>({...v,[item.id]:Math.min(item.bestand,(v[item.id]||0)+1)}))} style={{width:30,height:30,borderRadius:8,background:C.bg,border:`1px solid ${C.border}`,cursor:"pointer",fontSize:18,color:C.text,display:"flex",alignItems:"center",justifyContent:"center"}}>+</button>
+                  </div>
+                </div>
+              </div>
+            ))}
+          </Card>
+        </div>
+      )}
+
+      <Field label="Notizen"><TA value={notiz} onChange={e=>setNotiz(e.target.value)} placeholder="Befunde, Hinweise für nächste Wartung …"/></Field>
+
+      <PBtn onClick={()=>onSave({datum:todayStr(),aufgaben:[...aufgaben,...extras],verbrauch,notiz,newStunden})}>
+        <Ico n="check" s={16} c="#fff"/>Wartung abschließen &amp; speichern
+      </PBtn>
+    </Modal>
+  );
+};
+
+// ══════════════════════════════════════════════════════════════════════════════
+// LOGIN
+// ══════════════════════════════════════════════════════════════════════════════
+const LoginScreen = ({onLogin}) => {
+  const [pw,setPw] = useState("");
+  const [show,setShow] = useState(false);
+  const [err,setErr] = useState(false);
+
+  const attempt = () => {
+    if(pw===window.APP_CONFIG.PASSWORD){ sessionStorage.setItem("ks_auth","1"); onLogin(); }
+    else { setErr(true); setTimeout(()=>setErr(false),1500); }
+  };
+
+  return (
+    <div style={{minHeight:"100vh",background:C.bg,display:"flex",flexDirection:"column",alignItems:"center",justifyContent:"center",padding:"40px 24px"}}>
+      <div style={{width:"100%",maxWidth:360}}>
+        {/* Logo */}
+        <div style={{textAlign:"center",marginBottom:40}}>
+          <div style={{width:72,height:72,borderRadius:20,background:C.orange,display:"flex",alignItems:"center",justifyContent:"center",margin:"0 auto 16px",boxShadow:`0 8px 24px ${C.orange}55`}}>
+            <Ico n="flame" s={36} c="#fff"/>
+          </div>
+          <div style={{fontSize:22,fontWeight:800,color:C.text,letterSpacing:"-0.5px"}}>Kaminstudio Cölbe</div>
+          <div style={{fontSize:14,color:C.light,marginTop:4}}>Service & Wartung</div>
+        </div>
+
+        <Card style={{padding:24}}>
+          <div style={{marginBottom:20,textAlign:"center"}}>
+            <Ico n="lock" s={22} c={C.mid}/>
+            <div style={{fontSize:15,color:C.mid,marginTop:8}}>Bitte Passwort eingeben</div>
+          </div>
+          <div style={{position:"relative",marginBottom:16}}>
+            <Inp
+              type={show?"text":"password"}
+              value={pw}
+              onChange={e=>setPw(e.target.value)}
+              onKeyDown={e=>e.key==="Enter"&&attempt()}
+              placeholder="Passwort"
+              style={{paddingRight:46,border:`1.5px solid ${err?C.red:C.border}`,transition:"border-color 0.2s"}}
+            />
+            <button onClick={()=>setShow(s=>!s)} style={{position:"absolute",right:12,top:"50%",transform:"translateY(-50%)",background:"none",border:"none",cursor:"pointer",color:C.light,display:"flex",alignItems:"center"}}>
+              <Ico n={show?"eyeOff":"eye"} s={18} c={C.light}/>
+            </button>
+          </div>
+          {err && <div style={{color:C.red,fontSize:13,textAlign:"center",marginBottom:12}}>Falsches Passwort</div>}
+          <PBtn onClick={attempt}>Einloggen</PBtn>
+        </Card>
+      </div>
+    </div>
+  );
+};
+
+// ══════════════════════════════════════════════════════════════════════════════
+// KALENDER
+// ══════════════════════════════════════════════════════════════════════════════
+const KalenderView = ({termine,reload}) => {
+  const [modal,setModal] = useState(false);
+  const [form,setForm] = useState({});
+  const [cur,setCur] = useState(new Date());
+  const [saving,setSaving] = useState(false);
+
+  const ms = `${cur.getFullYear()}-${String(cur.getMonth()+1).padStart(2,"0")}`;
+  const monthT = termine.filter(t=>t.datum?.startsWith(ms)).sort((a,b)=>a.datum>b.datum?1:-1);
+  const upcoming = termine.filter(t=>!t.erledigt&&t.datum>=todayStr()).sort((a,b)=>a.datum>b.datum?1:-1).slice(0,5);
+  const overdue = termine.filter(t=>!t.erledigt&&t.datum<todayStr());
+
+  const tCol = {wartung:C.orange,termin:C.blue,erinnerung:"#7C3AED",lieferung:C.green};
+  const tLabel = {wartung:"Wartung",termin:"Termin",erinnerung:"Erinnerung",lieferung:"Lieferung"};
+
+  const openAdd = (d="") => { setForm({id:uid(),titel:"",datum:d||todayStr(),typ:"termin",beschreibung:"",erledigt:false}); setModal(true); };
+  const openEdit = t => { setForm({...t}); setModal(true); };
+
+  const saveT = async () => {
+    setSaving(true);
+    await dbUpsert("termine",{...form,updated_at:new Date().toISOString()});
+    await reload(); setSaving(false); setModal(false);
+  };
+  const toggle = async t => {
+    await dbUpsert("termine",{...t,erledigt:!t.erledigt,updated_at:new Date().toISOString()});
+    await reload();
+  };
+  const del = async id => {
+    await dbDelete("termine",id); await reload(); setModal(false);
+  };
+
+  // Grid
+  const firstDow = (new Date(cur.getFullYear(),cur.getMonth(),1).getDay()+6)%7;
+  const daysInM = new Date(cur.getFullYear(),cur.getMonth()+1,0).getDate();
+  const cells = [...Array(firstDow).fill(null),...Array.from({length:daysInM},(_,i)=>i+1)];
+  const tDays = new Set(monthT.map(t=>new Date(t.datum+"T12:00").getDate()));
+
+  return (
+    <div style={{padding:"16px 16px 100px",maxWidth:480,margin:"0 auto"}}>
+      <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:18}}>
+        <h1 style={{margin:0,fontSize:26,fontWeight:800,color:C.text,letterSpacing:"-0.5px"}}>Kalender</h1>
+        <button onClick={()=>openAdd()} style={{background:C.orange,border:"none",borderRadius:12,width:42,height:42,display:"flex",alignItems:"center",justifyContent:"center",cursor:"pointer",color:"#fff",boxShadow:`0 3px 10px ${C.orange}44`}}>
+          <Ico n="plus" s={20} c="#fff"/>
+        </button>
+      </div>
+
+      {overdue.length>0 && (
+        <div style={{background:C.redL,border:`1px solid ${C.red}30`,borderRadius:12,padding:"11px 15px",marginBottom:14,display:"flex",gap:10,alignItems:"center"}}>
+          <Ico n="warn" s={18} c={C.red}/>
+          <span style={{color:C.red,fontWeight:600,fontSize:14}}>{overdue.length} überfällige{overdue.length>1?"":"r"} Termin{overdue.length>1?"e":""}</span>
+        </div>
+      )}
+
+      {/* Mini-Kalender */}
+      <Card style={{padding:16,marginBottom:16}}>
+        <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:12}}>
+          <button onClick={()=>{const d=new Date(cur);d.setMonth(d.getMonth()-1);setCur(d);}} style={{background:C.bg,border:`1px solid ${C.border}`,borderRadius:9,width:32,height:32,cursor:"pointer",display:"flex",alignItems:"center",justifyContent:"center"}}><Ico n="cL" s={15} c={C.mid}/></button>
+          <span style={{fontWeight:700,fontSize:15,color:C.text}}>{fmtMonthNav(cur)}</span>
+          <button onClick={()=>{const d=new Date(cur);d.setMonth(d.getMonth()+1);setCur(d);}} style={{background:C.bg,border:`1px solid ${C.border}`,borderRadius:9,width:32,height:32,cursor:"pointer",display:"flex",alignItems:"center",justifyContent:"center"}}><Ico n="cR" s={15} c={C.mid}/></button>
+        </div>
+        <div style={{display:"grid",gridTemplateColumns:"repeat(7,1fr)",gap:2,textAlign:"center"}}>
+          {["Mo","Di","Mi","Do","Fr","Sa","So"].map(d=><div key={d} style={{fontSize:10,fontWeight:700,color:C.light,padding:"3px 0"}}>{d}</div>)}
+          {cells.map((d,i)=>{
+            const ds=d?`${cur.getFullYear()}-${String(cur.getMonth()+1).padStart(2,"0")}-${String(d).padStart(2,"0")}`:"";
+            const isT=ds===todayStr(); const hasT=d&&tDays.has(d);
+            return <div key={i} onClick={()=>d&&openAdd(ds)} style={{padding:"6px 0",borderRadius:8,cursor:d?"pointer":"default",background:isT?C.orange:"transparent",position:"relative"}}>
+              <span style={{fontSize:13,fontWeight:isT?700:400,color:isT?"#fff":d?C.text:"transparent"}}>{d||""}</span>
+              {hasT&&!isT&&<div style={{width:4,height:4,borderRadius:"50%",background:C.orange,position:"absolute",bottom:2,left:"50%",transform:"translateX(-50%)"}}/>}
+            </div>;
+          })}
+        </div>
+      </Card>
+
+      {/* Nächste Termine — Monat + Name */}
+      {upcoming.length>0 && (<>
+        <OL>Nächste Termine</OL>
+        <Card style={{marginBottom:16,overflow:"hidden"}}>
+          {upcoming.map((t,i)=>(
+            <div key={t.id}>
+              {i>0&&<Div/>}
+              <div style={{padding:"13px 15px",display:"flex",alignItems:"center",gap:12}}>
+                <div style={{width:4,height:46,borderRadius:2,background:tCol[t.typ]||C.blue,flexShrink:0}}/>
+                <div style={{flex:1,cursor:"pointer"}} onClick={()=>openEdit(t)}>
+                  <div style={{fontWeight:700,fontSize:15,color:C.text}}>{t.titel}</div>
+                  <div style={{fontSize:13,color:C.mid,marginTop:2}}>
+                    <span style={{background:`${tCol[t.typ]||C.blue}18`,color:tCol[t.typ]||C.blue,borderRadius:5,padding:"1px 6px",fontSize:11,fontWeight:700,marginRight:6}}>{tLabel[t.typ]||"Termin"}</span>
+                    {fmtMonthYear(t.datum)}
+                  </div>
+                </div>
+                <button onClick={()=>toggle(t)} style={{width:32,height:32,borderRadius:9,background:C.greenL,border:`1px solid ${C.green}30`,cursor:"pointer",display:"flex",alignItems:"center",justifyContent:"center"}}><Ico n="check" s={14} c={C.green}/></button>
+              </div>
+            </div>
+          ))}
+        </Card>
+      </>)}
+
+      {/* Monats-Liste */}
+      {monthT.length>0 && (<>
+        <OL>Termine in {fmtMonthNav(cur)}</OL>
+        <Card style={{overflow:"hidden"}}>
+          {monthT.map((t,i)=>(
+            <div key={t.id}>
+              {i>0&&<Div/>}
+              <div style={{padding:"12px 15px",display:"flex",gap:12,alignItems:"flex-start"}}>
+                <div style={{minWidth:30,textAlign:"center"}}>
+                  <div style={{fontWeight:800,fontSize:18,color:C.text,lineHeight:1}}>{new Date(t.datum+"T12:00").getDate()}</div>
+                  <div style={{fontSize:10,color:C.light}}>{new Date(t.datum+"T12:00").toLocaleDateString("de-DE",{weekday:"short"})}</div>
+                </div>
+                <div style={{flex:1,cursor:"pointer"}} onClick={()=>openEdit(t)}>
+                  <span style={{background:`${tCol[t.typ]||C.blue}18`,color:tCol[t.typ]||C.blue,borderRadius:5,padding:"1px 6px",fontSize:11,fontWeight:700,marginRight:6}}>{tLabel[t.typ]}</span>
+                  <span style={{fontWeight:600,color:t.erledigt?C.light:C.text,fontSize:14,textDecoration:t.erledigt?"line-through":"none"}}>{t.titel}</span>
+                  {t.beschreibung&&<div style={{fontSize:12,color:C.mid,marginTop:3}}>{t.beschreibung}</div>}
+                </div>
+                <div style={{display:"flex",gap:5}}>
+                  <button onClick={()=>toggle(t)} style={{width:28,height:28,borderRadius:8,background:t.erledigt?C.greenL:C.bg,border:`1px solid ${t.erledigt?C.green+"40":C.border}`,cursor:"pointer",display:"flex",alignItems:"center",justifyContent:"center"}}><Ico n="check" s={13} c={t.erledigt?C.green:C.light}/></button>
+                  <button onClick={()=>del(t.id)} style={{width:28,height:28,borderRadius:8,background:C.bg,border:`1px solid ${C.border}`,cursor:"pointer",display:"flex",alignItems:"center",justifyContent:"center"}}><Ico n="trash" s={13} c={C.red}/></button>
+                </div>
+              </div>
+            </div>
+          ))}
+        </Card>
+      </>)}
+
+      {modal&&(
+        <Modal title="Termin" onClose={()=>setModal(false)}>
+          <Field label="Titel"><Inp value={form.titel||""} onChange={e=>setForm({...form,titel:e.target.value})} placeholder="Termin-Titel"/></Field>
+          <Field label="Datum"><Inp value={form.datum||todayStr()} onChange={e=>setForm({...form,datum:e.target.value})} type="date"/></Field>
+          <Field label="Typ"><Sel value={form.typ||"termin"} onChange={e=>setForm({...form,typ:e.target.value})}><option value="termin">Termin</option><option value="wartung">Wartung</option><option value="erinnerung">Erinnerung</option><option value="lieferung">Lieferung</option></Sel></Field>
+          <Field label="Notiz"><TA value={form.beschreibung||""} onChange={e=>setForm({...form,beschreibung:e.target.value})}/></Field>
+          <PBtn onClick={saveT}>{saving?"Speichert …":"Speichern"}</PBtn>
+          {termine.find(t=>t.id===form.id)&&<DBtn onClick={()=>del(form.id)}>Termin löschen</DBtn>}
+        </Modal>
+      )}
+    </div>
+  );
+};
+
+// ══════════════════════════════════════════════════════════════════════════════
+// WARTUNG
+// ══════════════════════════════════════════════════════════════════════════════
+const WartungView = ({oefen,termine,lager,reload}) => {
+  const [screen,setScreen] = useState("list");
+  const [sel,setSel] = useState(null);
+  const [form,setForm] = useState({});
+  const [protokoll,setProtokoll] = useState(false);
+  const [delConfirm,setDelConfirm] = useState(false);
+  const [saving,setSaving] = useState(false);
+
+  const back = () => { setScreen("list"); setSel(null); setDelConfirm(false); };
+
+  const applyNew = async (result, imgs) => {
+    setSaving(true);
+    const now = todayStr();
+    const o = {
+      id: uid(),
+      name: form.name||result.typ||"Pelletofen",
+      kunde: form.kunde||"",
+      standort: form.standort||"",
+      seriennummer: result.seriennummer||"",
+      mac: result.mac||"",
+      typ: result.typ||"",
+      betriebsstunden: result.betriebsstunden||0,
+      anzahl_zuendungen: result.anzahlZuendungen||0,
+      alarme: JSON.stringify(result.alarme||[]),
+      letzte_screenshots: JSON.stringify(imgs),
+      letzte_analyse_datum: now,
+      letzte_wartung: now,
+      h_pro_tag: null,
+      history: JSON.stringify([]),
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    };
+    const nw = calcNextWartung({...o, alarme: result.alarme||[], h_pro_tag: null});
+    o.next_wartung = nw;
+    await dbUpsert("oefen", o);
+    // Termin anlegen
+    const termin = {id:uid(),titel:`${o.kunde||o.name} · ${o.typ||"Ofen"}`,datum:nw,typ:"wartung",ofen_id:o.id,erledigt:false,beschreibung:"",created_at:new Date().toISOString(),updated_at:new Date().toISOString()};
+    await dbUpsert("termine", termin);
+    await reload(); setSaving(false);
+    const loaded = await dbGet("oefen");
+    setSel(loaded.find(x=>x.id===o.id)||o); setScreen("detail");
+  };
+
+  const applyUpdate = async (result, imgs) => {
+    setSaving(true);
+    const now = todayStr();
+    const prev = sel.betriebsstunden;
+    let hProTag = sel.h_pro_tag;
+    if(result.betriebsstunden!=null && prev!=null && sel.letzte_analyse_datum){
+      const dH = result.betriebsstunden - prev;
+      const dD = Math.max(1,(new Date(now)-new Date(sel.letzte_analyse_datum))/86400000);
+      if(dH>0) hProTag = Math.round((dH/dD)*10)/10;
+    }
+    const updated = {...sel, betriebsstunden:result.betriebsstunden??sel.betriebsstunden, anzahl_zuendungen:result.anzahlZuendungen??sel.anzahl_zuendungen, alarme:JSON.stringify(result.alarme?.length?result.alarme:JSON.parse(sel.alarme||"[]")), letzte_screenshots:JSON.stringify(imgs), letzte_analyse_datum:now, h_pro_tag:hProTag, updated_at:new Date().toISOString()};
+    updated.next_wartung = calcNextWartung({...updated,h_pro_tag:hProTag});
+    await dbUpsert("oefen",updated);
+    await reload(); setSaving(false);
+    setSel(updated); setScreen("detail");
+  };
+
+  const doWartung = async (data) => {
+    setSaving(true);
+    const {datum,aufgaben,verbrauch,notiz,newStunden} = data;
+    // Lager buchen
+    for(const [id,menge] of Object.entries(verbrauch)){
+      if(menge<=0) continue;
+      const item = lager.find(i=>i.id===id);
+      if(!item) continue;
+      const bew = JSON.parse(item.bewegungen||"[]");
+      bew.push({id:uid(),typ:"ab",menge,datum,notiz:`Wartung: ${sel.name||sel.kunde}`});
+      await dbUpsert("lager",{...item,bestand:Math.max(0,item.bestand-menge),bewegungen:JSON.stringify(bew),updated_at:new Date().toISOString()});
+    }
+    // Ofen updaten
+    let hProTag = sel.h_pro_tag;
+    if(newStunden!=null && sel.betriebsstunden!=null && sel.letzte_analyse_datum){
+      const dH=newStunden-sel.betriebsstunden;
+      const dD=Math.max(1,(new Date(datum)-new Date(sel.letzte_analyse_datum))/86400000);
+      if(dH>0) hProTag=Math.round((dH/dD)*10)/10;
+    }
+    const hist = JSON.parse(sel.history||"[]");
+    hist.push({datum,aufgaben,verbrauch,notiz,betriebsstunden:newStunden});
+    const updated = {...sel,betriebsstunden:newStunden??sel.betriebsstunden,letzte_wartung:datum,letzte_analyse_datum:newStunden!=null?datum:sel.letzte_analyse_datum,h_pro_tag:hProTag,history:JSON.stringify(hist),updated_at:new Date().toISOString()};
+    updated.next_wartung = calcNextWartung({...updated});
+    await dbUpsert("oefen",updated);
+    // Termin erledigen + neu anlegen
+    const ex = termine.find(t=>t.ofen_id===sel.id&&!t.erledigt&&t.typ==="wartung");
+    if(ex) await dbUpsert("termine",{...ex,erledigt:true,updated_at:new Date().toISOString()});
+    await dbUpsert("termine",{id:uid(),titel:`${updated.kunde||updated.name} · ${updated.typ||"Ofen"}`,datum:updated.next_wartung,typ:"wartung",ofen_id:updated.id,erledigt:false,beschreibung:"",created_at:new Date().toISOString(),updated_at:new Date().toISOString()});
+    await reload(); setSaving(false); setProtokoll(false);
+    setSel(updated); setScreen("detail");
+  };
+
+  const deleteOfen = async () => {
+    await dbDelete("oefen",sel.id);
+    const exT = termine.filter(t=>t.ofen_id===sel.id);
+    for(const t of exT) await dbDelete("termine",t.id);
+    await reload(); back();
+  };
+
+  // ── LIST ──
+  if(screen==="list") return (
+    <div style={{padding:"16px 16px 100px",maxWidth:480,margin:"0 auto"}}>
+      <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:18}}>
+        <h1 style={{margin:0,fontSize:26,fontWeight:800,color:C.text,letterSpacing:"-0.5px"}}>Wartung</h1>
+        <button onClick={()=>{setForm({id:uid(),kunde:"",name:"",standort:""});setScreen("add");}} style={{background:C.orange,border:"none",borderRadius:12,width:42,height:42,display:"flex",alignItems:"center",justifyContent:"center",cursor:"pointer",color:"#fff",boxShadow:`0 3px 10px ${C.orange}44`}}>
+          <Ico n="plus" s={20} c="#fff"/>
+        </button>
+      </div>
+      {oefen.length===0?(
+        <div style={{textAlign:"center",padding:"60px 20px",color:C.light}}>
+          <Ico n="flame" s={52} c={C.orangeM}/>
+          <p style={{marginTop:16,fontSize:15,lineHeight:1.7}}>Noch keine Öfen angelegt.<br/>Tippe auf + um einen Kunden anzulegen.</p>
+        </div>
+      ):oefen.map(o=>{
+        const days=daysUntil(o.next_wartung);
+        const col=days<0?C.red:days<60?C.orange:C.green;
+        const bg=days<0?C.redL:days<60?C.orangeL:C.greenL;
+        return (
+          <Card key={o.id} style={{marginBottom:12,cursor:"pointer"}} onClick={()=>{setSel(o);setScreen("detail");}}>
+            <div style={{padding:"15px 16px"}}>
+              <div style={{display:"flex",alignItems:"flex-start",gap:13}}>
+                <div style={{width:46,height:46,borderRadius:13,background:C.orangeL,display:"flex",alignItems:"center",justifyContent:"center",flexShrink:0}}><Ico n="flame" s={24} c={C.orange}/></div>
+                <div style={{flex:1}}>
+                  <div style={{fontWeight:700,fontSize:16,color:C.text}}>{o.kunde||o.name}</div>
+                  <div style={{fontSize:13,color:C.mid}}>{o.typ||o.name}{o.standort?` · ${o.standort}`:""}</div>
+                  {o.seriennummer&&<div style={{fontSize:11,color:C.light,fontFamily:"monospace",marginTop:2}}>SN: {o.seriennummer}</div>}
+                </div>
+                <div style={{background:bg,borderRadius:10,padding:"6px 11px",textAlign:"center",flexShrink:0}}>
+                  <div style={{fontSize:13,fontWeight:800,color:col,whiteSpace:"nowrap"}}>{days<0?"Überfällig":fmtMonthYear(o.next_wartung)}</div>
+                  <div style={{fontSize:10,color:C.light,marginTop:1}}>{o.h_pro_tag!=null?`${o.h_pro_tag} h/Tag`:"Saisonal"}</div>
+                </div>
+              </div>
+            </div>
+          </Card>
+        );
+      })}
+    </div>
+  );
+
+  // ── ADD ──
+  if(screen==="add") return (
+    <div style={{padding:"16px 16px 100px",maxWidth:480,margin:"0 auto"}}>
+      <button onClick={back} style={{background:"none",border:"none",color:C.orange,display:"flex",alignItems:"center",gap:6,padding:"0 0 20px",cursor:"pointer",fontSize:15,fontWeight:600}}><Ico n="back" s={18} c={C.orange}/>Zurück</button>
+      <h2 style={{fontWeight:800,fontSize:22,color:C.text,marginBottom:20}}>Neuen Kunden anlegen</h2>
+      <Card style={{padding:16,marginBottom:14}}>
+        <Field label="Kundenname"><Inp value={form.kunde||""} onChange={e=>setForm({...form,kunde:e.target.value})} placeholder="Vor- und Nachname"/></Field>
+        <Field label="Bezeichnung (optional)"><Inp value={form.name||""} onChange={e=>setForm({...form,name:e.target.value})} placeholder="z.B. Wohnzimmer-Ofen"/></Field>
+        <Field label="Adresse / Standort"><Inp value={form.standort||""} onChange={e=>setForm({...form,standort:e.target.value})} placeholder="Straße, Ort"/></Field>
+      </Card>
+      <Card style={{padding:16}}>
+        <div style={{fontWeight:700,color:C.text,fontSize:15,marginBottom:4}}>Screenshots aus der MCZ-App</div>
+        <div style={{fontSize:13,color:C.mid,marginBottom:14,lineHeight:1.6}}>
+          Zähler + Alarm-Historie + Gerätedaten hochladen.<br/>
+          KI liest Betriebsstunden aus → <strong>+2000 h Intervall</strong> startet.<br/>
+          Bis zum ersten echten Besuch wird saisonal geschätzt.
+        </div>
+        {saving?<div style={{textAlign:"center",padding:20,color:C.orange,fontWeight:600}}>Speichert …</div>:<ScreenshotAnalyzer onResult={applyNew}/>}
+      </Card>
+    </div>
+  );
+
+  // ── UPDATE ──
+  if(screen==="update") return (
+    <div style={{padding:"16px 16px 100px",maxWidth:480,margin:"0 auto"}}>
+      <button onClick={()=>setScreen("detail")} style={{background:"none",border:"none",color:C.orange,display:"flex",alignItems:"center",gap:6,padding:"0 0 20px",cursor:"pointer",fontSize:15,fontWeight:600}}><Ico n="back" s={18} c={C.orange}/>Zurück</button>
+      <h2 style={{fontWeight:800,fontSize:20,color:C.text,marginBottom:4}}>Screenshots aktualisieren</h2>
+      <p style={{color:C.mid,fontSize:14,marginBottom:18}}>{sel?.kunde||sel?.name}</p>
+      <Card style={{padding:16}}>
+        <div style={{background:C.orangeL,borderRadius:10,padding:"10px 13px",marginBottom:14,fontSize:13,color:C.orange,fontWeight:600}}>
+          Zuletzt: {sel?.betriebsstunden||"?"} h · {fmtDate(sel?.letzte_analyse_datum)}
+        </div>
+        {saving?<div style={{textAlign:"center",padding:20,color:C.orange,fontWeight:600}}>Speichert …</div>:<ScreenshotAnalyzer onResult={applyUpdate} prevStunden={sel?.betriebsstunden}/>}
+      </Card>
+    </div>
+  );
+
+  // ── DETAIL ──
+  if(screen==="detail"&&sel){
+    const o = oefen.find(x=>x.id===sel.id)||sel;
+    const days = daysUntil(o.next_wartung);
+    const col = days<0?C.red:days<60?C.orange:C.green;
+    const bg = days<0?C.redL:days<60?C.orangeL:C.greenL;
+    const alarme = JSON.parse(o.alarme||"[]");
+    const history = JSON.parse(o.history||"[]");
+    const screenshots = JSON.parse(o.letzte_screenshots||"[]");
+
+    return (
+      <div style={{paddingBottom:100,maxWidth:480,margin:"0 auto"}}>
+        <button onClick={back} style={{background:"none",border:"none",color:C.orange,display:"flex",alignItems:"center",gap:6,padding:"20px 16px 12px",cursor:"pointer",fontSize:15,fontWeight:600}}><Ico n="back" s={18} c={C.orange}/>Alle Öfen</button>
+        <div style={{padding:"0 16px"}}>
+          <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start",marginBottom:16}}>
+            <div>
+              <h2 style={{margin:"0 0 3px",fontWeight:800,fontSize:22,color:C.text,letterSpacing:"-0.3px"}}>{o.kunde||o.name}</h2>
+              <div style={{color:C.mid,fontSize:14}}>{o.typ||o.name}{o.standort?` · ${o.standort}`:""}</div>
+            </div>
+            <button onClick={()=>setScreen("update")} style={{background:C.orangeL,border:`1px solid ${C.orangeM}`,borderRadius:10,padding:"8px 12px",color:C.orange,fontSize:13,fontWeight:700,cursor:"pointer",display:"flex",alignItems:"center",gap:5}}><Ico n="up" s={14} c={C.orange}/>Update</button>
+          </div>
+
+          {/* Status */}
+          <div style={{background:bg,border:`1px solid ${col}30`,borderRadius:14,padding:"14px 16px",marginBottom:14,display:"flex",alignItems:"center",gap:12}}>
+            <Ico n={days<30?"warn":"check"} s={22} c={col}/>
+            <div>
+              <div style={{fontWeight:700,color:col,fontSize:15}}>{days<0?"Wartung überfällig!":days<60?"Wartung in Kürze fällig":"Wartungsstatus OK"}</div>
+              <div style={{fontSize:13,color:C.mid}}>Voraussichtlich: <strong>{fmtMonthYear(o.next_wartung)}</strong>{o.h_pro_tag!=null?` · Profil: ${o.h_pro_tag} h/Tag`:" · Saisonal geschätzt"}</div>
+            </div>
+          </div>
+
+          {/* Stats */}
+          <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:10,marginBottom:14}}>
+            {[["Betriebsstunden",o.betriebsstunden?`${o.betriebsstunden} h`:"–","clock"],["Zündungen",o.anzahl_zuendungen||"–","spark"],["Nächste Wartung",fmtMonthYear(o.next_wartung),"cal"],["Alarme",alarme.length||0,"warn"]].map(([l,v,ic])=>(
+              <Card key={l} style={{padding:"13px 14px"}}>
+                <div style={{fontSize:11,color:C.light,marginBottom:4}}>{l}</div>
+                <div style={{fontWeight:800,fontSize:ic==="cal"?14:20,color:C.text,letterSpacing:"-0.3px"}}>{v}</div>
+              </Card>
+            ))}
+          </div>
+
+          {/* Info */}
+          <Card style={{marginBottom:14,overflow:"hidden"}}>
+            {[["Seriennummer",o.seriennummer],["Typ",o.typ],["Standort",o.standort],["Letzte Wartung",fmtDate(o.letzte_wartung)],["Letzte Analyse",fmtDate(o.letzte_analyse_datum)]].filter(([,v])=>v).map(([k,v],i,arr)=>(
+              <div key={k}>
+                <div style={{display:"flex",justifyContent:"space-between",padding:"12px 15px"}}>
+                  <span style={{color:C.mid,fontSize:14}}>{k}</span>
+                  <span style={{fontWeight:600,color:C.text,fontSize:k==="Seriennummer"?13:14,fontFamily:k==="Seriennummer"?"monospace":"inherit",textAlign:"right",maxWidth:"58%",wordBreak:"break-all"}}>{v}</span>
+                </div>
+                {i<arr.length-1&&<Div/>}
+              </div>
+            ))}
+          </Card>
+
+          {/* Alarme */}
+          {alarme.length>0&&(
+            <Card style={{marginBottom:14,overflow:"hidden"}}>
+              <div style={{padding:"12px 15px 8px",fontWeight:700,fontSize:12,color:C.mid,textTransform:"uppercase",letterSpacing:"0.07em"}}>Alarm-Historie</div>
+              {alarme.slice(0,5).map((a,i)=>(
+                <div key={i}><Div/><div style={{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"10px 15px"}}>
+                  <div style={{display:"flex",alignItems:"center",gap:8}}>
+                    <span style={{background:a.typ==="A01"?C.orangeL:C.redL,color:a.typ==="A01"?C.orange:C.red,borderRadius:6,padding:"2px 8px",fontSize:12,fontWeight:700}}>{a.typ}</span>
+                    <span style={{color:C.text,fontSize:14}}>{a.datum}</span>
+                  </div>
+                  <span style={{color:C.light,fontSize:12,fontFamily:"monospace"}}>{a.uhrzeit}</span>
+                </div></div>
+              ))}
+              {alarme.length>5&&<div style={{padding:"8px 15px 12px",color:C.light,fontSize:13}}>+{alarme.length-5} weitere</div>}
+            </Card>
+          )}
+
+          {/* Wartungshistorie */}
+          {history.length>0&&(
+            <div style={{marginBottom:14}}>
+              <OL>Wartungshistorie</OL>
+              <Card style={{overflow:"hidden"}}>
+                {[...history].reverse().slice(0,3).map((h,i)=>(
+                  <div key={i}>
+                    {i>0&&<Div/>}
+                    <div style={{padding:"12px 15px"}}>
+                      <div style={{display:"flex",justifyContent:"space-between",marginBottom:4}}>
+                        <span style={{fontWeight:700,color:C.text,fontSize:14}}>Wartung</span>
+                        <span style={{fontSize:13,color:C.mid}}>{fmtDate(h.datum)}</span>
+                      </div>
+                      {h.aufgaben?.length>0&&<div style={{fontSize:12,color:C.mid}}>{h.aufgaben.slice(0,3).join(" · ")}{h.aufgaben.length>3?` +${h.aufgaben.length-3}`:""}</div>}
+                      {h.betriebsstunden&&<div style={{fontSize:12,color:C.light,marginTop:2}}>{h.betriebsstunden} h abgelesen</div>}
+                    </div>
+                  </div>
+                ))}
+              </Card>
+            </div>
+          )}
+
+          {/* Screenshots */}
+          {screenshots.length>0&&(
+            <div style={{marginBottom:16}}>
+              <OL>Letzte Screenshots</OL>
+              <div style={{display:"flex",gap:8,overflowX:"auto"}}>
+                {screenshots.map((s,i)=><img key={i} src={s} style={{height:120,borderRadius:10,border:`1px solid ${C.border}`,flexShrink:0}}/>)}
+              </div>
+            </div>
+          )}
+
+          <PBtn onClick={()=>setProtokoll(true)} bg={C.green}><Ico n="check" s={16} c="#fff"/>Wartung durchführen &amp; protokollieren</PBtn>
+
+          {delConfirm?(
+            <div style={{background:C.redL,border:`1px solid ${C.red}30`,borderRadius:12,padding:14}}>
+              <div style={{fontWeight:600,color:C.red,marginBottom:10}}>Ofen wirklich löschen?</div>
+              <div style={{display:"flex",gap:8}}>
+                <button onClick={deleteOfen} style={{flex:1,background:C.red,border:"none",borderRadius:10,padding:11,color:"#fff",fontWeight:700,fontSize:14,cursor:"pointer"}}>Ja, löschen</button>
+                <button onClick={()=>setDelConfirm(false)} style={{flex:1,background:C.bg,border:`1px solid ${C.border}`,borderRadius:10,padding:11,color:C.mid,fontWeight:600,fontSize:14,cursor:"pointer"}}>Abbrechen</button>
+              </div>
+            </div>
+          ):<GBtn onClick={()=>setDelConfirm(true)}>Ofen löschen</GBtn>}
+        </div>
+
+        {protokoll&&<WartungsModal ofen={o} lager={lager} onSave={doWartung} onClose={()=>setProtokoll(false)}/>}
+      </div>
+    );
+  }
+  return null;
+};
+
+// ══════════════════════════════════════════════════════════════════════════════
+// WARENSYSTEM
+// ══════════════════════════════════════════════════════════════════════════════
+const WarenView = ({lager,reload}) => {
+  const [addModal,setAddModal] = useState(false);
+  const [editModal,setEditModal] = useState(null);
+  const [zugModal,setZugModal] = useState(null);
+  const [form,setForm] = useState({});
+  const [zugM,setZugM] = useState(1);
+  const [zugN,setZugN] = useState("");
+  const [filterKat,setFilterKat] = useState("alle");
+
+  const existingKats = Array.from(new Set(lager.map(i=>i.kategorie).filter(Boolean)));
+  const kats = ["alle",...existingKats.sort()];
+  const filtered = filterKat==="alle"?lager:lager.filter(i=>(i.kategorie||"Sonstiges")===filterKat);
+  const low = lager.filter(i=>(i.bestand||0)<=(i.mindestbestand||1));
+
+  const saveItem = async () => {
+    if(!form.name?.trim()) return;
+    const item = {...form, bewegungen:form.bewegungen||"[]", created_at:form.created_at||new Date().toISOString(), updated_at:new Date().toISOString()};
+    await dbUpsert("lager",item); await reload(); setAddModal(false); setEditModal(null);
+  };
+
+  const minus = async (item) => {
+    if(item.bestand<=0) return;
+    const bew = JSON.parse(item.bewegungen||"[]");
+    bew.push({id:uid(),typ:"ab",menge:1,datum:todayStr()});
+    await dbUpsert("lager",{...item,bestand:item.bestand-1,bewegungen:JSON.stringify(bew),updated_at:new Date().toISOString()});
+    await reload();
+  };
+
+  const saveZugang = async () => {
+    const m=Math.max(1,Number(zugM));
+    const bew=JSON.parse(zugModal.bewegungen||"[]");
+    bew.push({id:uid(),typ:"zu",menge:m,datum:todayStr(),notiz:zugN});
+    await dbUpsert("lager",{...zugModal,bestand:(zugModal.bestand||0)+m,bewegungen:JSON.stringify(bew),updated_at:new Date().toISOString()});
+    await reload(); setZugModal(null); setZugM(1); setZugN("");
+  };
+
+  const delItem = async id => {
+    await dbDelete("lager",id); await reload(); setEditModal(null);
+  };
+
+  return (
+    <div style={{padding:"16px 16px 100px",maxWidth:480,margin:"0 auto"}}>
+      <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:4}}>
+        <h1 style={{margin:0,fontSize:26,fontWeight:800,color:C.text,letterSpacing:"-0.5px"}}>Warensystem</h1>
+        <button onClick={()=>{setForm({id:uid(),name:"",kategorie:"",einheit:"Stück",bestand:0,mindestbestand:2});setAddModal(true);}} style={{background:C.orange,border:"none",borderRadius:12,width:42,height:42,display:"flex",alignItems:"center",justifyContent:"center",cursor:"pointer",color:"#fff",boxShadow:`0 3px 10px ${C.orange}44`}}>
+          <Ico n="plus" s={20} c="#fff"/>
+        </button>
+      </div>
+      <div style={{fontSize:13,color:C.light,marginBottom:14}}>{lager.length} Artikel{low.length>0?<span style={{color:C.red}}> · {low.length} Warnung{low.length>1?"en":""}</span>:""}</div>
+
+      {low.length>0&&(
+        <div style={{background:C.redL,border:`1px solid ${C.red}30`,borderRadius:12,padding:"12px 15px",marginBottom:14}}>
+          <div style={{fontWeight:700,color:C.red,fontSize:13,marginBottom:6,display:"flex",alignItems:"center",gap:6}}><Ico n="warn" s={16} c={C.red}/>Nachbestellen</div>
+          {low.map(i=><div key={i.id} style={{display:"flex",justifyContent:"space-between",fontSize:14,color:C.text,padding:"2px 0"}}>
+            <span>{i.name}</span><span style={{color:C.red,fontWeight:700}}>{i.bestand} <span style={{color:C.light,fontWeight:400}}>/ {i.mindestbestand} {i.einheit}</span></span>
+          </div>)}
+        </div>
+      )}
+
+      {kats.length>1&&(
+        <div style={{display:"flex",gap:7,overflowX:"auto",paddingBottom:10}}>
+          {kats.map(k=>(
+            <button key={k} onClick={()=>setFilterKat(k)} style={{background:filterKat===k?C.dark:"transparent",border:`1.5px solid ${filterKat===k?C.dark:C.border}`,borderRadius:20,padding:"5px 13px",color:filterKat===k?"#fff":C.mid,fontSize:13,cursor:"pointer",whiteSpace:"nowrap",fontWeight:filterKat===k?700:400,flexShrink:0}}>
+              {k==="alle"?"Alle":k}
+            </button>
+          ))}
+        </div>
+      )}
+
+      {filtered.length===0?(
+        <div style={{textAlign:"center",padding:"50px 20px",color:C.light}}>
+          <Ico n="box" s={44} c={C.orangeM}/>
+          <p style={{marginTop:12,fontSize:15}}>Kein Material gefunden.</p>
+        </div>
+      ):(
+        <Card style={{overflow:"hidden"}}>
+          {filtered.map((item,idx)=>{
+            const isLow=(item.bestand||0)<=(item.mindestbestand||1);
+            const isZero=item.bestand<=0;
+            const bew=JSON.parse(item.bewegungen||"[]");
+            const last=bew[bew.length-1];
+            return (
+              <div key={item.id}>
+                {idx>0&&<Div/>}
+                <div style={{padding:"14px 15px"}}>
+                  <div style={{display:"flex",alignItems:"center",gap:12}}>
+                    <button onClick={()=>minus(item)} disabled={isZero} style={{width:38,height:38,borderRadius:10,flexShrink:0,background:isZero?C.bg:C.redL,border:`1.5px solid ${isZero?C.border:C.red+"50"}`,color:isZero?C.light:C.red,fontSize:24,fontWeight:300,cursor:isZero?"default":"pointer",display:"flex",alignItems:"center",justifyContent:"center",lineHeight:1}}>−</button>
+                    <div style={{flex:1,minWidth:0}}>
+                      <div style={{fontWeight:600,fontSize:15,color:C.text,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{item.name}</div>
+                      {item.kategorie&&<div style={{fontSize:12,color:C.light}}>{item.kategorie}</div>}
+                    </div>
+                    <div style={{textAlign:"right",flexShrink:0}}>
+                      <span style={{fontSize:24,fontWeight:800,color:isZero?C.red:isLow?C.orange:C.text,letterSpacing:"-0.5px"}}>{item.bestand}</span>
+                      <span style={{fontSize:13,color:C.light,marginLeft:3}}>{item.einheit}</span>
+                    </div>
+                  </div>
+                  <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginTop:10}}>
+                    <div>
+                      {isZero?<span style={{fontSize:12,fontWeight:700,color:C.red}}>⚠ Leer</span>
+                        :isLow?<span style={{fontSize:12,color:C.orange}}>Mindestbestand erreicht</span>
+                        :last?<span style={{fontSize:12,color:C.light}}>{last.typ==="zu"?"+":"-"}{last.menge} am {fmtDate(last.datum)}</span>
+                        :<span style={{fontSize:12,color:C.light}}>Min. {item.mindestbestand} {item.einheit}</span>}
+                    </div>
+                    <div style={{display:"flex",gap:7}}>
+                      <button onClick={()=>{setZugModal(item);setZugM(1);setZugN("");}} style={{background:C.greenL,border:`1px solid ${C.green}30`,borderRadius:9,padding:"6px 12px",color:C.green,fontSize:13,fontWeight:700,cursor:"pointer"}}>+ Zugang</button>
+                      <button onClick={()=>{setForm({...item});setEditModal(item);}} style={{background:C.bg,border:`1px solid ${C.border}`,borderRadius:9,padding:"6px 10px",color:C.mid,fontSize:16,cursor:"pointer"}}>···</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </Card>
+      )}
+
+      {/* Zugang Modal */}
+      {zugModal&&(
+        <Modal title={`Zugang · ${zugModal.name}`} onClose={()=>setZugModal(null)}>
+          <div style={{background:C.greenL,borderRadius:12,padding:"12px 15px",marginBottom:18,display:"flex",justifyContent:"space-between",alignItems:"center"}}>
+            <span style={{color:C.green,fontWeight:600,fontSize:14}}>Aktuell</span>
+            <span style={{color:C.green,fontWeight:800,fontSize:20}}>{zugModal.bestand} {zugModal.einheit}</span>
+          </div>
+          <Field label={`Menge (${zugModal.einheit})`}>
+            <div style={{display:"flex",alignItems:"center",gap:10}}>
+              <button onClick={()=>setZugM(m=>Math.max(1,m-1))} style={{width:42,height:42,borderRadius:10,background:C.bg,border:`1.5px solid ${C.border}`,fontSize:22,cursor:"pointer",display:"flex",alignItems:"center",justifyContent:"center"}}>−</button>
+              <Inp value={zugM} onChange={e=>setZugM(Math.max(1,Number(e.target.value)))} type="number" min="1" style={{textAlign:"center",fontSize:22,fontWeight:800}}/>
+              <button onClick={()=>setZugM(m=>m+1)} style={{width:42,height:42,borderRadius:10,background:C.bg,border:`1.5px solid ${C.border}`,fontSize:22,cursor:"pointer",display:"flex",alignItems:"center",justifyContent:"center"}}>+</button>
+            </div>
+          </Field>
+          <Field label="Notiz (optional)"><Inp value={zugN} onChange={e=>setZugN(e.target.value)} placeholder="Lieferant, Lieferschein-Nr. …"/></Field>
+          <div style={{background:C.greenL,border:`1px solid ${C.green}30`,borderRadius:10,padding:"11px 14px",marginBottom:14,display:"flex",justifyContent:"space-between"}}>
+            <span style={{color:C.mid,fontSize:14}}>Neuer Bestand</span>
+            <span style={{fontWeight:800,fontSize:18,color:C.green}}>{(zugModal.bestand||0)+Number(zugM)} {zugModal.einheit}</span>
+          </div>
+          <PBtn onClick={saveZugang} bg={C.green}>Zugang speichern</PBtn>
+        </Modal>
+      )}
+
+      {/* Bearbeiten Modal */}
+      {editModal&&(
+        <Modal title="Artikel bearbeiten" onClose={()=>setEditModal(null)}>
+          <Field label="Bezeichnung"><Inp value={form.name||""} onChange={e=>setForm({...form,name:e.target.value})}/></Field>
+          <Field label="Kategorie (frei)">
+            <Inp value={form.kategorie||""} onChange={e=>setForm({...form,kategorie:e.target.value})} placeholder="z.B. Dichtungen, Filter …"/>
+            {existingKats.length>0&&<div style={{display:"flex",gap:6,flexWrap:"wrap",marginTop:7}}>{existingKats.map(k=><button key={k} onClick={()=>setForm({...form,kategorie:k})} style={{background:form.kategorie===k?C.orangeL:C.bg,border:`1px solid ${form.kategorie===k?C.orangeM:C.border}`,borderRadius:8,padding:"4px 10px",fontSize:12,color:form.kategorie===k?C.orange:C.mid,cursor:"pointer"}}>{k}</button>)}</div>}
+          </Field>
+          <Field label="Bestand"><Inp value={form.bestand??0} onChange={e=>setForm({...form,bestand:Number(e.target.value)})} type="number" min="0"/></Field>
+          <Field label="Einheit"><Inp value={form.einheit||"Stück"} onChange={e=>setForm({...form,einheit:e.target.value})}/></Field>
+          <Field label="Mindestbestand"><Inp value={form.mindestbestand??2} onChange={e=>setForm({...form,mindestbestand:Number(e.target.value)})} type="number" min="0"/></Field>
+          {editModal.bewegungen&&JSON.parse(editModal.bewegungen).length>0&&(
+            <div style={{marginBottom:14}}>
+              <OL>Buchungshistorie</OL>
+              <Card style={{overflow:"hidden"}}>
+                {[...JSON.parse(editModal.bewegungen)].reverse().slice(0,6).map((b,i,arr)=>(
+                  <div key={b.id}>
+                    <div style={{display:"flex",justifyContent:"space-between",padding:"9px 13px"}}>
+                      <span style={{fontWeight:700,color:b.typ==="zu"?C.green:C.red,fontSize:14}}>{b.typ==="zu"?"+":"-"}{b.menge} {editModal.einheit}{b.notiz?` · ${b.notiz}`:""}</span>
+                      <span style={{fontSize:12,color:C.light}}>{fmtDate(b.datum)}</span>
+                    </div>
+                    {i<arr.length-1&&<Div/>}
+                  </div>
+                ))}
+              </Card>
+            </div>
+          )}
+          <PBtn onClick={saveItem}>Speichern</PBtn>
+          <DBtn onClick={()=>delItem(form.id)}>Artikel löschen</DBtn>
+        </Modal>
+      )}
+
+      {/* Neuer Artikel */}
+      {addModal&&(
+        <Modal title="Neuer Artikel" onClose={()=>setAddModal(false)}>
+          <Field label="Bezeichnung"><Inp value={form.name||""} onChange={e=>setForm({...form,name:e.target.value})} placeholder="z.B. Türdichtung 6mm"/></Field>
+          <Field label="Kategorie (frei)">
+            <Inp value={form.kategorie||""} onChange={e=>setForm({...form,kategorie:e.target.value})} placeholder="z.B. Dichtungen, Filter, Pellets …"/>
+            {existingKats.length>0&&<div style={{display:"flex",gap:6,flexWrap:"wrap",marginTop:7}}>{existingKats.map(k=><button key={k} onClick={()=>setForm({...form,kategorie:k})} style={{background:form.kategorie===k?C.orangeL:C.bg,border:`1px solid ${form.kategorie===k?C.orangeM:C.border}`,borderRadius:8,padding:"4px 10px",fontSize:12,color:form.kategorie===k?C.orange:C.mid,cursor:"pointer"}}>{k}</button>)}</div>}
+          </Field>
+          <Field label="Anfangsbestand"><Inp value={form.bestand??0} onChange={e=>setForm({...form,bestand:Number(e.target.value)})} type="number" min="0"/></Field>
+          <Field label="Einheit"><Inp value={form.einheit||"Stück"} onChange={e=>setForm({...form,einheit:e.target.value})} placeholder="Stück, m, kg, l …"/></Field>
+          <Field label="Mindestbestand (Warngrenze)"><Inp value={form.mindestbestand??2} onChange={e=>setForm({...form,mindestbestand:Number(e.target.value)})} type="number" min="0"/></Field>
+          <PBtn onClick={saveItem}>Artikel anlegen</PBtn>
+        </Modal>
+      )}
+    </div>
+  );
+};
+
+// ══════════════════════════════════════════════════════════════════════════════
+// MAIN APP
+// ══════════════════════════════════════════════════════════════════════════════
+const App = () => {
+  const [auth,setAuth] = useState(!!sessionStorage.getItem("ks_auth"));
+  const [tab,setTab] = useState("kalender");
+  const [oefen,setOefen] = useState([]);
+  const [termine,setTermine] = useState([]);
+  const [lager,setLager] = useState([]);
+  const [loading,setLoading] = useState(true);
+
+  const loadAll = useCallback(async () => {
+    const [o,t,l] = await Promise.all([dbGet("oefen"),dbGet("termine"),dbGet("lager")]);
+    setOefen(o); setTermine(t); setLager(l);
+    setLoading(false);
+  },[]);
+
+  useEffect(()=>{ if(auth) loadAll(); else setLoading(false); },[auth]);
+
+  if(!auth) return <LoginScreen onLogin={()=>{setAuth(true);loadAll();}}/>;
+
+  if(loading) return (
+    <div style={{minHeight:"100vh",background:C.bg,display:"flex",flexDirection:"column",alignItems:"center",justifyContent:"center",gap:14}}>
+      <div style={{width:64,height:64,borderRadius:18,background:C.orange,display:"flex",alignItems:"center",justifyContent:"center",boxShadow:`0 8px 24px ${C.orange}55`}}><Ico n="flame" s={32} c="#fff"/></div>
+      <div style={{fontWeight:800,fontSize:20,color:C.text,letterSpacing:"-0.3px"}}>Kaminstudio Cölbe</div>
+      <div style={{color:C.light,fontSize:14}}>Daten werden geladen …</div>
+    </div>
+  );
+
+  const badgeKal = termine.filter(t=>!t.erledigt&&t.datum<todayStr()).length;
+  const badgeWart = oefen.filter(o=>daysUntil(o.next_wartung)<60).length;
+  const badgeWaren = lager.filter(i=>(i.bestand||0)<=(i.mindestbestand||1)).length;
+  const nav = [{id:"kalender",label:"Kalender",icon:"cal",badge:badgeKal},{id:"wartung",label:"Wartung",icon:"wrench",badge:badgeWart},{id:"waren",label:"Warensystem",icon:"box",badge:badgeWaren}];
+
+  return (
+    <div style={{minHeight:"100vh",background:C.bg,maxWidth:"100%"}}>
+      {/* Header */}
+      <div style={{background:C.card,borderBottom:`1px solid ${C.border}`,padding:"env(safe-area-inset-top,0px) 20px 14px",paddingTop:"max(env(safe-area-inset-top,0px), 14px)",position:"sticky",top:0,zIndex:50,boxShadow:"0 1px 10px rgba(0,0,0,0.05)"}}>
+        <div style={{maxWidth:480,margin:"0 auto",display:"flex",alignItems:"center",justifyContent:"space-between"}}>
+          <div style={{display:"flex",alignItems:"center",gap:10}}>
+            <div style={{width:34,height:34,borderRadius:9,background:C.orange,display:"flex",alignItems:"center",justifyContent:"center"}}><Ico n="flame" s={18} c="#fff"/></div>
+            <div>
+              <div style={{fontWeight:800,fontSize:16,color:C.text,letterSpacing:"-0.3px"}}>Kaminstudio Cölbe</div>
+              <div style={{fontSize:11,color:C.light}}>Service &amp; Wartung</div>
+            </div>
+          </div>
+          <button onClick={()=>{sessionStorage.removeItem("ks_auth");setAuth(false);}} style={{background:"none",border:"none",color:C.light,cursor:"pointer",fontSize:12,padding:"4px 8px"}}>Abmelden</button>
+        </div>
+      </div>
+
+      {/* Content */}
+      {tab==="kalender"&&<KalenderView termine={termine} reload={loadAll}/>}
+      {tab==="wartung"&&<WartungView oefen={oefen} termine={termine} lager={lager} reload={loadAll}/>}
+      {tab==="waren"&&<WarenView lager={lager} reload={loadAll}/>}
+
+      {/* Bottom Nav */}
+      <div style={{position:"fixed",bottom:0,left:0,right:0,background:"rgba(255,255,255,0.97)",backdropFilter:"blur(20px)",borderTop:`1px solid ${C.border}`,display:"flex",zIndex:100,paddingBottom:"env(safe-area-inset-bottom,0px)",boxShadow:"0 -2px 20px rgba(0,0,0,0.06)"}}>
+        {nav.map(item=>(
+          <button key={item.id} onClick={()=>setTab(item.id)} style={{flex:1,background:"none",border:"none",padding:"11px 0 10px",cursor:"pointer",display:"flex",flexDirection:"column",alignItems:"center",gap:4,color:tab===item.id?C.orange:C.light,position:"relative",transition:"color 0.15s"}}>
+            {item.badge>0&&<div style={{position:"absolute",top:7,right:"calc(50% - 20px)",background:C.orange,borderRadius:"50%",width:16,height:16,fontSize:10,fontWeight:800,color:"#fff",display:"flex",alignItems:"center",justifyContent:"center",border:"2px solid #FAFAF8"}}>{item.badge>9?"9+":item.badge}</div>}
+            <Ico n={item.icon} s={22} c={tab===item.id?C.orange:C.light}/>
+            <span style={{fontSize:10,fontWeight:tab===item.id?800:500}}>{item.label}</span>
+            {tab===item.id&&<div style={{position:"absolute",top:0,left:"50%",transform:"translateX(-50%)",width:28,height:2.5,background:C.orange,borderRadius:"0 0 3px 3px"}}/>}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+};
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App/>);
+</script>
+</body>
+</html>
